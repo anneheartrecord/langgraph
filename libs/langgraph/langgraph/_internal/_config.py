@@ -306,22 +306,29 @@ def ensure_config(*configs: RunnableConfig | None) -> RunnableConfig:
                 if _is_not_empty(v)
             },
         )
+    # The configurable dict inherited from the ambient run context above must
+    # be replaced — not merged — by the first explicitly passed one: it carries
+    # run-scoped keys (checkpoint_ns, checkpoint_id, ...) from the enclosing
+    # task, so merging them into an invocation that supplies its own
+    # configurable (e.g. a separately checkpointed graph invoked with its own
+    # thread_id from inside a node) would store that run's checkpoints under
+    # the enclosing task's namespace. Explicit configs still shallow-merge
+    # with each other so keys bound via with_config(...) survive invoke-time
+    # configs that supply only a subset of keys.
+    conf_is_ambient = True
     for config in configs:
         if config is None:
             continue
         for k, v in config.items():
             if _is_not_empty(v) and k in CONFIG_KEYS:
                 if k == CONF:
-                    # Shallow-merge configurable dicts across configs so values
-                    # bound via with_config(...) (e.g. ls_agent_type) are
-                    # preserved when later configs (e.g. invoke-time) only
-                    # specify a subset of keys like thread_id.
                     existing = empty.get(k)
                     empty[k] = (
                         {**cast(dict, existing), **cast(dict, v)}
-                        if existing
+                        if existing and not conf_is_ambient
                         else cast(dict, v).copy()
                     )
+                    conf_is_ambient = False
                 elif k == "callbacks":
                     empty["callbacks"] = _merge_callbacks(
                         empty.get("callbacks"), cast(Callbacks, v)

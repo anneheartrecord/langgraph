@@ -114,3 +114,44 @@ async def test_with_config_tags_preserved_on_invoke() -> None:
     await graph.ainvoke({}, {"tags": ["invoke"]})
     assert "bound" in captured, "bound tag was dropped by ensure_config overwrite"
     assert "invoke" in captured, "invoke-time tag not present"
+
+
+def test_ensure_config_explicit_configurable_replaces_ambient() -> None:
+    """A configurable passed explicitly must replace — not merge over — the
+    configurable inherited from the ambient run context, so run-scoped keys
+    (checkpoint_ns, checkpoint_id, ...) of an enclosing task don't leak into
+    an invocation that supplies its own configurable (#8038). Explicit
+    configs still shallow-merge with each other (#7926).
+    """
+    from langchain_core.runnables.config import var_child_runnable_config
+
+    from langgraph._internal._config import ensure_config
+
+    ambient = {
+        "configurable": {
+            "thread_id": "parent-thread",
+            "checkpoint_ns": "parent_node:task-id",
+            "checkpoint_id": "parent-checkpoint",
+        }
+    }
+    token = var_child_runnable_config.set(ambient)
+    try:
+        # explicit configurable replaces the ambient one entirely
+        config = ensure_config({"configurable": {"thread_id": "child-thread"}})
+        assert config["configurable"] == {"thread_id": "child-thread"}
+
+        # explicit configs still merge with each other (with_config + invoke)
+        config = ensure_config(
+            {"configurable": {"ls_agent_type": "root"}},
+            {"configurable": {"thread_id": "child-thread"}},
+        )
+        assert config["configurable"] == {
+            "ls_agent_type": "root",
+            "thread_id": "child-thread",
+        }
+
+        # without an explicit configurable the ambient one is inherited
+        config = ensure_config({"tags": ["t"]})
+        assert config["configurable"] == ambient["configurable"]
+    finally:
+        var_child_runnable_config.reset(token)

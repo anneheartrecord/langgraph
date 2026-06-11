@@ -639,3 +639,62 @@ def test_stateful_namespace_isolation(
         "broccoli round 2",
         "Veggie: broccoli round 2",
     ]
+
+
+def test_own_checkpointer_own_thread_invoked_in_node(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """A graph compiled with its own checkpointer and invoked with its own
+    thread_id from inside another graph's node must store checkpoints under
+    its own namespace and accumulate state across parent invocations.
+
+    Regression test for #8038: the child's explicit configurable was merged
+    over the ambient parent task config, inheriting checkpoint_ns from the
+    parent so the child's state was written under the parent task's namespace
+    and never found again on read.
+    """
+
+    class ChildState(TypedDict):
+        count: int
+
+    def child_node(state: ChildState) -> dict:
+        return {"count": (state.get("count") or 0) + 1}
+
+    child = (
+        StateGraph(ChildState)
+        .add_node("child_node", child_node)
+        .add_edge(START, "child_node")
+        .compile(checkpointer=sync_checkpointer)
+    )
+    child_thread_id = str(uuid4())
+    child_config = {"configurable": {"thread_id": child_thread_id}}
+
+    class OuterState(TypedDict):
+        turn: int
+
+    def call_child(state: OuterState) -> dict:
+        turn = state.get("turn") or 0
+        child.invoke(
+            {"count": 0} if turn == 0 else {},
+            config={"configurable": {"thread_id": child_thread_id}},
+        )
+        return {"turn": turn + 1}
+
+    parent = (
+        StateGraph(OuterState)
+        .add_node("call_child", call_child)
+        .add_edge(START, "call_child")
+        .compile(checkpointer=sync_checkpointer)
+    )
+    parent_config = {"configurable": {"thread_id": str(uuid4())}}
+
+    parent.invoke({"turn": 0}, parent_config)
+    child_state = child.get_state(child_config)
+    assert child_state.values == {"count": 1}
+    # the child's checkpoint must live under its own root namespace,
+    # not under the parent task's namespace
+    assert child_state.config["configurable"].get("checkpoint_ns", "") == ""
+
+    parent.invoke({}, parent_config)
+    child_state = child.get_state(child_config)
+    assert child_state.values == {"count": 2}
