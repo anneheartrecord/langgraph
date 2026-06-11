@@ -117,6 +117,7 @@ class JsonPlusSerializer(SerializerProtocol):
             _normalize_allowlist(allowed_json_modules)
         )
         self._allowed_msgpack_modules = _normalize_allowlist(allowed_msgpack_modules)
+        self._registered_msgpack_modules: set[tuple[str, ...]] = set()
 
         self._custom_unpack_ext_hook = __unpack_ext_hook__ is not None
         self._unpack_ext_hook = (
@@ -128,9 +129,30 @@ class JsonPlusSerializer(SerializerProtocol):
     def with_msgpack_allowlist(
         self, extra_allowlist: Iterable[tuple[str, ...] | type]
     ) -> JsonPlusSerializer:
-        """Return a new serializer with a merged msgpack allowlist."""
+        """Return a new serializer with a merged msgpack allowlist.
+
+        On a permissive serializer (the default), the extra entries are
+        registered as known first-party types: their unregistered-type
+        deserialization warning is suppressed, while behavior for all other
+        types is unchanged (warn and allow). On a restrictive serializer,
+        the entries are merged into the allowlist.
+        """
         base_allowlist = self._allowed_msgpack_modules
-        if base_allowlist is True or base_allowlist is False:
+        if base_allowlist is True:
+            registered = self._registered_msgpack_modules | _normalize_module_keys(
+                tuple(extra_allowlist)
+            )
+            if registered == self._registered_msgpack_modules:
+                return self
+            clone = copy.copy(self)
+            clone._registered_msgpack_modules = registered
+            if not clone._custom_unpack_ext_hook:
+                clone._unpack_ext_hook = _create_msgpack_ext_hook(
+                    clone._allowed_msgpack_modules,
+                    clone._registered_msgpack_modules,
+                )
+            return clone
+        if base_allowlist is False:
             return self
         elif base_allowlist:
             base_allowlist = set(base_allowlist)
@@ -545,12 +567,17 @@ def _send_from_args(args: Sequence[Any]) -> Any:
 
 def _create_msgpack_ext_hook(
     allowed_modules: set[tuple[str, ...]] | Literal[True] | None,
+    registered_modules: set[tuple[str, ...]] | None = None,
 ) -> Callable[[int, bytes], Any]:
     """Create msgpack ext hook with allowlist.
 
     Args:
         allowed_modules: Set of (module, name) tuples that are allowed to be
         deserialized, or True to allow all with warnings for unregistered types, or None to only allow safe types.
+        registered_modules: Set of (module, name) tuples registered as known
+        first-party types. Only consulted when ``allowed_modules`` is True
+        (permissive mode), where registered types deserialize without the
+        unregistered-type warning.
 
     Returns:
         An ext_hook function for use with ormsgpack.unpackb.
@@ -564,6 +591,9 @@ def _create_msgpack_ext_hook(
             return True
 
         if allowed_modules is True:
+            if registered_modules and key in registered_modules:
+                # explicitly registered first-party type: allow silently
+                return True
             # default is to warn but allow unregistered types
             emit_serde_event(
                 {

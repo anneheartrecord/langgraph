@@ -891,6 +891,62 @@ def test_msgpack_allowlist_silences_warning(caplog: pytest.LogCaptureFixture) ->
     assert result == obj
 
 
+def test_with_msgpack_allowlist_registers_types_in_permissive_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Registering first-party types on a permissive serializer silences their warning.
+
+    Regression test for #7695: framework integrators need a way to register
+    their own types without flipping the serializer into strict mode.
+    """
+    current = _lg_msgpack.STRICT_MSGPACK_ENABLED
+    _lg_msgpack.STRICT_MSGPACK_ENABLED = False
+    serde = JsonPlusSerializer().with_msgpack_allowlist(
+        [
+            ("tests.test_jsonplus", "MyPydantic"),
+            ("tests.test_jsonplus", "InnerPydantic"),
+        ]
+    )
+
+    obj = MyPydantic(foo="test", bar=42, inner=InnerPydantic(hello="world"))
+
+    caplog.clear()
+    dumped = serde.dumps_typed(obj)
+    result = serde.loads_typed(dumped)
+
+    assert "unregistered type" not in caplog.text.lower()
+    assert result == obj
+    _lg_msgpack.STRICT_MSGPACK_ENABLED = current
+
+
+def test_with_msgpack_allowlist_keeps_permissive_for_unregistered_types(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Registering types must NOT flip a permissive serializer into strict mode.
+
+    Regression test for #7695: after an integrator registers its first-party
+    types, user-defined types must still warn-and-deserialize, not be blocked
+    and degraded to dicts.
+    """
+    current = _lg_msgpack.STRICT_MSGPACK_ENABLED
+    _lg_msgpack.STRICT_MSGPACK_ENABLED = False
+    serde = JsonPlusSerializer().with_msgpack_allowlist(
+        [("some.framework.module", "FrameworkInterrupt")]
+    )
+
+    obj = MyPydantic(foo="test", bar=42, inner=InnerPydantic(hello="world"))
+
+    caplog.clear()
+    dumped = serde.dumps_typed(obj)
+    result = serde.loads_typed(dumped)
+
+    # still permissive: warned but fully revived, not degraded to a dict
+    assert "unregistered type" in caplog.text.lower()
+    assert "blocked deserialization" not in caplog.text.lower()
+    assert result == obj
+    _lg_msgpack.STRICT_MSGPACK_ENABLED = current
+
+
 def test_msgpack_none_blocks_unregistered(caplog: pytest.LogCaptureFixture) -> None:
     """allowed_msgpack_modules=None should block unregistered types."""
     serde = JsonPlusSerializer(allowed_msgpack_modules=None)
